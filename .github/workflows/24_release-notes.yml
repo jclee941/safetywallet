@@ -2,12 +2,11 @@ name: Release Notes Generator
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to generate release notes for'
+        description: Existing tag for the release
         required: true
         type: string
 
@@ -16,115 +15,75 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: release-notes-${{ github.ref }}
+  group: release-notes-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   generate:
-    runs-on: ${{ github.repository_visibility == 'private' && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@v2
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
+      - name: Fetch release history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Generate Release Notes
-        id: notes
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Group commits since the previous reachable version
+        shell: bash
         run: |
-          set -eu
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          PREVIOUS_TAG=$(git tag --sort=-creatordate | grep -v "$TAG" | head -n 1)
-          
-          if [ -z "$PREVIOUS_TAG" ]; then
-            RANGE="$TAG"
-          else
-            RANGE="$PREVIOUS_TAG..$TAG"
-          fi
-          
-          {
-            echo "## What's Changed in $TAG"
-            echo ""
-          } > release_notes.md
-          
-          # Categorize commits
-          FEATS=$(git log --pretty=format:"- %s (%h)" "$RANGE" --grep="^feat" 2>/dev/null || true)
-          FIXES=$(git log --pretty=format:"- %s (%h)" "$RANGE" --grep="^fix" 2>/dev/null || true)
-          DOCS=$(git log --pretty=format:"- %s (%h)" "$RANGE" --grep="^docs" 2>/dev/null || true)
-          REFACTORS=$(git log --pretty=format:"- %s (%h)" "$RANGE" --grep="^refactor" 2>/dev/null || true)
-          CHORES=$(git log --pretty=format:"- %s (%h)" "$RANGE" --grep="^chore" 2>/dev/null || true)
-          
-          if [ -n "$FEATS" ]; then
-            {
-              echo "### ✨ Features"
-              echo "$FEATS"
-              echo ""
-            } >> release_notes.md
-          fi
-          
-          if [ -n "$FIXES" ]; then
-            {
-              echo "### 🐛 Bug Fixes"
-              echo "$FIXES"
-              echo ""
-            } >> release_notes.md
-          fi
-          
-          if [ -n "$DOCS" ]; then
-            {
-              echo "### 📚 Documentation"
-              echo "$DOCS"
-              echo ""
-            } >> release_notes.md
-          fi
-          
-          if [ -n "$REFACTORS" ]; then
-            {
-              echo "### 🔧 Refactoring"
-              echo "$REFACTORS"
-              echo ""
-            } >> release_notes.md
-          fi
-          
-          if [ -n "$CHORES" ]; then
-            {
-              echo "### 🧹 Maintenance"
-              echo "$CHORES"
-              echo ""
-            } >> release_notes.md
-          fi
-          
-          echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/$PREVIOUS_TAG...$TAG" >> release_notes.md
-          
-          cat release_notes.md
-          
-          # Set output for next step
-          BODY=$(cat release_notes.md)
-          {
-            echo "body<<EOF"
-            echo "$BODY"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          from urllib.parse import quote
 
-      - name: Create or Update Release
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          tag = os.environ["TAG"]
+          if not tag or tag.startswith("-"):
+              raise SystemExit("Expected a release tag")
+          ref = "refs/tags/" + tag
+          git("check-ref-format", ref)
+          commit = git("rev-parse", "--verify", ref + "^{commit}")
+          tags = git("for-each-ref", "--merged=" + commit, "--sort=-creatordate",
+                     "--format=%(refname:strip=2)", "refs/tags/v*").splitlines()
+          previous = next((t for t in tags if t != tag), None)
+          span = f"refs/tags/{previous}..{commit}" if previous else commit
+          labels = {"feat": "✨ Features", "fix": "🐛 Bug Fixes", "docs": "📚 Documentation",
+                    "refactor": "♻️ Refactoring", "chore": "🧹 Maintenance"}
+          groups = {name: [] for name in labels}
+          for line in git("log", "--format=%s (%h)", span, "--").splitlines():
+              for name in labels:
+                  if line.startswith(name):
+                      groups[name].append("- " + line)
+                      break
+          notes = [f"## What's Changed in {tag}"]
+          for name, lines in groups.items():
+              if lines:
+                  notes.append("### " + labels[name] + "\n" + "\n".join(lines))
+          current = quote(tag, safe="")
+          link = f"compare/{quote(previous, safe='')}...{current}" if previous else f"commits/{current}"
+          notes.append(f"**Full Changelog**: {os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/{link}")
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text("\n\n".join(notes) + "\n", encoding="utf-8")
+          PY
+      - name: Create or update release notes
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          BODY="${{ steps.notes.outputs.body }}"
-          
-          # Check if release exists
-          EXISTING=$(gh release view "$TAG" --repo "${{ github.repository }}" --json url 2>/dev/null || echo "")
-          
-          if [ -n "$EXISTING" ]; then
-            gh release edit "$TAG" --repo "${{ github.repository }}" --notes "$BODY"
-            echo "Updated release $TAG"
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          test -s "$notes"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url >/dev/null; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
           else
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "$TAG" --notes "$BODY"
-            echo "Created release $TAG"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$notes"
           fi
