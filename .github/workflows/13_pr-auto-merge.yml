@@ -1,7 +1,7 @@
 name: PR Auto-Merge (human-authored)
 
 # Enables auto-merge (squash) on a PR when:
-#   - the author is human (NOT *[bot] — dependabot has its own workflow)
+#   - the author is human (NOT *[bot])
 #   - the PR is not draft
 #   - mergeStateStatus eventually reaches CLEAN
 #   - all required checks pass (handled by branch protection, not us)

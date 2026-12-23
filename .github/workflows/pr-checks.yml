@@ -43,8 +43,7 @@ jobs:
               raise SystemExit("Merge is on hold")
           ref = pr["head"]["ref"]
           docs = ref == "bot/auto-readme-update" and files == ["README.md"]
-          deps = ref.startswith("dependabot/") and all(f.endswith(("package.json", "package-lock.json")) for f in files)
-          if not (docs or deps) and (pr["additions"] + pr["deletions"] > 500 or len(files) > 50):
+          if not docs and (pr["additions"] + pr["deletions"] > 500 or len(files) > 50):
               raise SystemExit("Split the PR into at most 500 changed lines and 50 files")
           if any(re.search(r"(^|/)\.env(\.(?!example$|sample$|template$)|$)|(^|/)(\.secrets\.toml|id_rsa|\.npmrc)$|\.pem$", f) for f in files):
               raise SystemExit("Sensitive file in the PR")
